@@ -227,7 +227,8 @@ void InkHUD::InkHUD::refreshTouchStatus(bool async)
     for (SystemApplet *applet : systemApplets) {
         if (strcmp(applet->name, "TouchStatus") != 0)
             continue;
-        const bool enabled = isTouchEnabled();
+        // A variant that replaces the stock surfaces draws its own touch lock
+        const bool enabled = isTouchEnabled() || replacesStockSystemSurfaces;
         if (applet->isForeground() == !enabled)
             return;
         if (enabled)
@@ -237,6 +238,19 @@ void InkHUD::InkHUD::refreshTouchStatus(bool async)
         forceUpdate(Drivers::EInk::UpdateTypes::FAST, true, async);
         return;
     }
+}
+
+void InkHUD::InkHUD::setRenderHoldProvider(RenderHoldProvider provider)
+{
+    renderHoldProvider = provider;
+}
+
+bool InkHUD::InkHUD::isRenderHeld() const
+{
+    if (!renderHoldProvider)
+        return false;
+
+    return renderHoldProvider();
 }
 
 // Call this when your user button gets a short press
@@ -481,9 +495,9 @@ void InkHUD::InkHUD::prevTile()
     windowManager->prevTile();
 }
 
-bool InkHUD::InkHUD::showApplet(uint8_t appletIndex)
+bool InkHUD::InkHUD::showApplet(uint8_t appletIndex, EInk::UpdateTypes updateType, bool all)
 {
-    return windowManager->showApplet(appletIndex);
+    return windowManager->showApplet(appletIndex, updateType, all);
 }
 
 bool InkHUD::InkHUD::selectTileAt(uint16_t x, uint16_t y)
@@ -536,6 +550,11 @@ void InkHUD::InkHUD::forceUpdate(EInk::UpdateTypes type, bool all, bool async)
 void InkHUD::InkHUD::awaitUpdate()
 {
     renderer->awaitUpdate();
+}
+
+bool InkHUD::InkHUD::isUpdating()
+{
+    return renderer->isUpdating();
 }
 
 // Ask the window manager to potentially bring a different user applet to foreground
