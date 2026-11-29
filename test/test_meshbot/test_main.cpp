@@ -104,6 +104,7 @@
 #include "mesh/mesh-pb-constants.h"
 #include "modules/MeshBotModule.h"
 #include "support/MockMeshService.h"
+#include "support/meshbot_web_fixtures.h"
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -130,6 +131,7 @@ class TestableBot : public MeshBotModule
     using MeshBotModule::cmdMoon;
     using MeshBotModule::cmdNotify;
     using MeshBotModule::cmdPing;
+    using MeshBotModule::cmdQuake;
     using MeshBotModule::cmdRoll;
     using MeshBotModule::cmdRules;
     using MeshBotModule::cmdSeen;
@@ -137,12 +139,14 @@ class TestableBot : public MeshBotModule
     using MeshBotModule::cmdStats;
     using MeshBotModule::cmdSun;
     using MeshBotModule::cmdVer;
+    using MeshBotModule::cmdWeather;
     using MeshBotModule::cmdWhoami;
     using MeshBotModule::Command;
     using MeshBotModule::handleReceived;
     using MeshBotModule::isPrivilegedSenderAuthorized;
     using MeshBotModule::kCommands;
     using MeshBotModule::moonAgeDays;
+    using MeshBotModule::onFetchDone;
     using MeshBotModule::parseCommand;
     using MeshBotModule::parseDistance;
     using MeshBotModule::parseDuration;
@@ -154,6 +158,17 @@ class TestableBot : public MeshBotModule
     using MeshBotModule::sunRiseSet;
     using MeshBotModule::txBackstopAllows;
     using MeshBotModule::wantPacket;
+
+    // The network seam: record each URL and say whether the fetch started. Refused by default, which
+    // is what a board without WiFi does. Results are delivered by calling onFetchDone directly.
+    meshbotfetch::Error fetchErr = meshbotfetch::Other;
+    std::vector<std::string> fetched;
+    meshbotfetch::Error startFetch(const char *url) override
+    {
+        fetched.push_back(url);
+        return fetchErr;
+    }
+    int pollFetch(const char **, size_t *, meshbotfetch::Error *, int *) override { return 0; }
 };
 
 // Minimal NodeDB stand-in so node-aware commands (seen, whoami) can be
@@ -274,12 +289,14 @@ static void test_cmdHelp_listsCommands()
     bot->cmdHelp(pkt, "", out, sizeof(out));
     TEST_ASSERT_NOT_NULL(strstr(out, " ping"));
     TEST_ASSERT_NOT_NULL(strstr(out, " echo"));
+    TEST_ASSERT_NOT_NULL(strstr(out, " weather"));
+    TEST_ASSERT_NOT_NULL(strstr(out, " quake"));
     // Public help omits privileged action commands and points at "help all".
     TEST_ASSERT_NULL(strstr(out, " ackping"));
     TEST_ASSERT_NOT_NULL(strstr(out, "+help all"));
     // The lookup commands take an optional argument with two different meanings, so help has to
     // say which is which - the listing alone reads as if anyone may name any node.
-    TEST_ASSERT_NOT_NULL(strstr(out, "bare=you, !id=admin"));
+    TEST_ASSERT_NOT_NULL(strstr(out, "seen: bare=you, !id=admin"));
     TEST_ASSERT_TRUE(strlen(out) < sizeof(out) - 1); // still a single untruncated text packet
 }
 
@@ -457,8 +474,8 @@ static void test_dumpAllCommands()
     pkt.relay_node = 0x2c;
 
     printf("\n===== MeshBot command outputs =====\n");
-    static const char *const names[] = {"help", "ping", "signal", "echo", "whoami", "ver",   "seen", "stats",
-                                        "sun",  "moon", "vote",   "roll", "flip",   "8ball", "joke"};
+    static const char *const names[] = {"help", "ping", "signal", "echo", "whoami", "ver",  "seen",    "stats", "sun",
+                                        "moon", "vote", "roll",   "flip", "8ball",  "joke", "weather", "quake"};
     for (const char *name : names) {
         char probe[32];
         snprintf(probe, sizeof(probe), "%s", name);
@@ -2349,6 +2366,286 @@ static void test_notify_everyBatteryNearFullReArms()
     TEST_ASSERT_EQUAL_UINT(sent + 1, h.rtr->sent.size());
 }
 
+// weather and quake answer late: the handler starts a fetch and leaves its reply empty, and the answer
+// goes out from onFetchDone, threaded to the command, where the command came from. Naming another
+// node ("weather !id") is open to anyone, unlike seen !id: the user decided a node's shared position is
+// already as public as Meshtastic's position precision makes it.
+namespace
+{
+constexpr double kAthensLat = 37.98, kAthensLon = 23.73;
+const char *const kWeatherToday = "Now 16° ☁️ 9km/h SE · Today 14/18° ⛈️ 80%";
+
+meshtastic_MeshPacket webCommandFrom(NodeNum from, uint32_t id)
+{
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = from;
+    p.to = kBotNode;
+    p.id = id;
+    return p;
+}
+
+void setClock(uint32_t utc)
+{
+    struct timeval tv = {(time_t)utc, 0};
+    setBootRelativeTimeForUnitTest(100);
+    perhapsSetRTC(RTCQualityNTP, &tv, true);
+}
+} // namespace
+
+static void test_cmdWeather_noPosition()
+{
+    BotHarness h;
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("No position from you. Share it, or try: weather thessaloniki", out);
+    bot->cmdQuake(webCommandFrom(kPeerNode, 2), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("No position from you. Share it, or try: quake thessaloniki", out);
+    TEST_ASSERT_EQUAL_UINT(0, bot->fetched.size());
+}
+
+static void test_cmdWeather_deferredReply()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 77), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[0].c_str(), "latitude=37.9800"));
+    bot->onFetchDone(kForecastJson);
+    TEST_ASSERT_EQUAL_UINT(1, h.rtr->sent.size());
+    const meshtastic_MeshPacket &dm = h.rtr->sent.back();
+    TEST_ASSERT_EQUAL_UINT32(kPeerNode, dm.to);
+    TEST_ASSERT_EQUAL_UINT32(77, dm.decoded.reply_id);
+    TEST_ASSERT_EQUAL_STRING(kWeatherToday, lastReply(h.rtr));
+
+    // Asked on a channel, answered on that channel.
+    meshtastic_MeshPacket bc = webCommandFrom(kPeerNode, 78);
+    bc.to = NODENUM_BROADCAST;
+    bc.channel = 1;
+    bot->cmdWeather(bc, "tmrw", out, sizeof(out));
+    bot->onFetchDone(kForecastJson);
+    TEST_ASSERT_EQUAL_UINT32(NODENUM_BROADCAST, h.rtr->sent.back().to);
+    TEST_ASSERT_EQUAL_UINT8(1, h.rtr->sent.back().channel);
+    TEST_ASSERT_EQUAL_UINT32(78, h.rtr->sent.back().decoded.reply_id);
+}
+
+static void test_cmdWeather_cacheHit()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    place(h, 0x00000055, kAthensLat + 0.001, kAthensLon); // a neighbour ~100 m away
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    bot->onFetchDone(kForecastJson);
+    bot->cmdWeather(webCommandFrom(0x00000055, 2), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING(kWeatherToday, out);
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+    Time::advanceTestMillis(10u * 60 * 1000 + 1);
+    out[0] = '\0';
+    bot->cmdWeather(webCommandFrom(0x00000055, 3), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+}
+
+static void test_cmdWeather_busy()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    bot->cmdWeather(webCommandFrom(kPeerNode, 2), "week", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Busy, try again in a moment.", out);
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+}
+
+static void test_cmdWeather_fetchRefused()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Weather unavailable, try later.", out);
+    bot->fetchErr = meshbotfetch::Ok;
+    out[0] = '\0';
+    bot->cmdWeather(webCommandFrom(kPeerNode, 2), "", out, sizeof(out));
+    bot->onFetchDone(nullptr);
+    TEST_ASSERT_EQUAL_STRING("Weather unavailable, try later.", lastReply(h.rtr));
+    // An error body is as good as no body.
+    bot->cmdWeather(webCommandFrom(kPeerNode, 3), "week", out, sizeof(out));
+    bot->onFetchDone(R"({"error":true,"reason":"x"})");
+    TEST_ASSERT_EQUAL_STRING("Open-Meteo sent an answer I can't read, try later.", lastReply(h.rtr));
+}
+
+static void test_cmdWeather_place()
+{
+    BotHarness h;
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "tmrw thessaloniki", out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[0].c_str(), "geocoding-api.open-meteo.com/v1/search?name=thessaloniki&"));
+    bot->onFetchDone(kGeocodeJson);
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[1].c_str(), "latitude=40.6407&longitude=22.9349"));
+    bot->onFetchDone(kForecastJson);
+    TEST_ASSERT_EQUAL_STRING_LEN("Thessaloniki: Tmrw ", lastReply(h.rtr), 19);
+
+    bot->cmdWeather(webCommandFrom(kPeerNode, 2), "atlantis", out, sizeof(out));
+    bot->onFetchDone(R"({"generationtime_ms":0.1})");
+    TEST_ASSERT_EQUAL_STRING("Can't find \"atlantis\".", lastReply(h.rtr));
+}
+
+static void test_cmdWeather_otherNode()
+{
+    BotHarness h;
+    nodeInfoLiteSetBit(&h.db->node, NODEINFO_BITFIELD_HAS_USER_MASK, true);
+    strncpy(h.db->node.short_name, "CAFE", sizeof(h.db->node.short_name) - 1);
+    place(h, kPeerNode, 40.64, 22.93);
+    setClock((uint32_t)time(NULL));
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    // A stranger on the public channel, no admin key.
+    meshtastic_MeshPacket bc = webCommandFrom(0x00000066, 5);
+    bc.to = NODENUM_BROADCAST;
+    bot->cmdWeather(bc, "!433a1b2c", out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[0].c_str(), "api.open-meteo.com/v1/forecast?latitude=40.6400"));
+    bot->onFetchDone(kForecastJson);
+    TEST_ASSERT_EQUAL_STRING_LEN("CAFE: Now ", lastReply(h.rtr), 10);
+
+    bot->cmdQuake(bc, "7d @!433a1b2c", out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[1].c_str(), "latitude=40.6400&longitude=22.9300"));
+    bot->onFetchDone(NOA_HEADER);
+
+    bot->cmdWeather(bc, "!deadcafe", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("No position for !deadcafe.", out);
+    bot->cmdWeather(bc, "!zz", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("No position for !zz.", out);
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+    // Without the "!" it is a place, however hex it looks.
+    out[0] = '\0';
+    bot->cmdWeather(bc, "cafe", out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT(3, bot->fetched.size());
+    TEST_ASSERT_NOT_NULL(strstr(bot->fetched[2].c_str(), "search?name=cafe&"));
+}
+
+static void test_cmdQuake_needsClock()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdQuake(webCommandFrom(kPeerNode, 1), "9d", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("quake [Nd] [M<mag>] [place|!id]", out);
+    resetRTCStateForTests();
+    bot->cmdQuake(webCommandFrom(kPeerNode, 2), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Clock not set yet, try later.", out);
+    TEST_ASSERT_EQUAL_UINT(0, bot->fetched.size());
+    struct timeval tv = {time(NULL), 0};
+    TEST_ASSERT_EQUAL_INT(RTCSetResultSuccess, perhapsSetRTC(RTCQualityNTP, &tv));
+    TEST_ASSERT_NOT_EQUAL(0, getValidTime(RTCQualityDevice));
+}
+
+static void test_cmdQuake_deferredReply()
+{
+    // The RTC refuses a time before the build epoch, so the fixture's own "now" can't be set here;
+    // test_meshbot_web pins the exact text for it. This pins that the job carries the clock it was
+    // asked at into both the query and the reply.
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    setClock((uint32_t)time(NULL));
+    const uint32_t now = getValidTime(RTCQualityDevice);
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdQuake(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+    TEST_ASSERT_EQUAL_UINT(1, bot->fetched.size());
+    char url[400];
+    meshbotweb::quakeUrl(url, sizeof(url), kAthensLat, kAthensLon, meshbotweb::QuakeQuery{}, now);
+    TEST_ASSERT_EQUAL_STRING(url, bot->fetched[0].c_str());
+    bot->onFetchDone(kNoaText);
+    char expected[200];
+    meshbotweb::formatQuakes(kNoaText, kAthensLat, kAthensLon, now, meshbotweb::QuakeQuery{}, nullptr, expected,
+                             sizeof(expected));
+    TEST_ASSERT_EQUAL_STRING(expected, lastReply(h.rtr));
+    TEST_ASSERT_EQUAL_STRING_LEN("M3.0 152km W · ", lastReply(h.rtr), 16);
+    bot->onFetchDone(kNoaText); // nothing is waiting any more
+    TEST_ASSERT_EQUAL_UINT(1, h.rtr->sent.size());
+}
+
+// A 200 that isn't NOA's table (a captive portal, a body cut short) must not become a cached
+// "No M3+ quakes": that is a false all-clear, not an outage message.
+static void test_cmdQuake_garbageIsUnavailable()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    setClock((uint32_t)time(NULL));
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdQuake(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    bot->onFetchDone("<html><body>Login to the hotspot</body></html>");
+    TEST_ASSERT_EQUAL_STRING("NOA sent an answer I can't read, try later.", lastReply(h.rtr));
+    bot->cmdQuake(webCommandFrom(kPeerNode, 2), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out); // not served from the cache: it fetches again
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+}
+
+static void test_webJob_timesOut()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    setClock((uint32_t)time(NULL));
+    bot->fetchErr = meshbotfetch::Ok;
+    char out[200] = {0};
+    bot->cmdQuake(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    Time::advanceTestMillis(29000); // room for a slow 15 s read after a place lookup
+    bot->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, h.rtr->sent.size());
+    Time::advanceTestMillis(1001);
+    bot->runOnce();
+    TEST_ASSERT_EQUAL_STRING("NOA didn't answer in time, try later.", lastReply(h.rtr));
+    // The slot is free again.
+    bot->cmdQuake(webCommandFrom(kPeerNode, 2), "7d", out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT(2, bot->fetched.size());
+}
+
+// A failure says what went wrong and, for network trouble, which service: NOA for quake data,
+// Open-Meteo for forecasts and for the place lookup that comes before either.
+static void test_webJob_failureReasons()
+{
+    BotHarness h;
+    place(h, kPeerNode, kAthensLat, kAthensLon);
+    setClock((uint32_t)time(NULL));
+    char out[200] = {0};
+    bot->fetchErr = meshbotfetch::NoWifi;
+    bot->cmdWeather(webCommandFrom(kPeerNode, 1), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Bot has no internet right now, try later.", out);
+    bot->fetchErr = meshbotfetch::LowMemory;
+    bot->cmdQuake(webCommandFrom(kPeerNode, 2), "", out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Bot is low on memory, try again in a minute.", out);
+
+    bot->fetchErr = meshbotfetch::Ok;
+    bot->cmdQuake(webCommandFrom(kPeerNode, 3), "", out, sizeof(out));
+    bot->onFetchDone(nullptr, meshbotfetch::CantConnect);
+    TEST_ASSERT_EQUAL_STRING("Can't reach NOA, try later.", lastReply(h.rtr));
+    bot->cmdQuake(webCommandFrom(kPeerNode, 4), "7d", out, sizeof(out));
+    bot->onFetchDone(nullptr, meshbotfetch::Dropped);
+    TEST_ASSERT_EQUAL_STRING("Lost the connection to NOA, try later.", lastReply(h.rtr));
+    bot->cmdWeather(webCommandFrom(kPeerNode, 5), "", out, sizeof(out));
+    bot->onFetchDone(nullptr, meshbotfetch::HttpStatus, 503);
+    TEST_ASSERT_EQUAL_STRING("Open-Meteo answered with error 503, try later.", lastReply(h.rtr));
+    // A quake for a place starts with Open-Meteo's place lookup.
+    bot->cmdQuake(webCommandFrom(kPeerNode, 6), "thessaloniki", out, sizeof(out));
+    bot->onFetchDone(nullptr, meshbotfetch::Timeout);
+    TEST_ASSERT_EQUAL_STRING("Open-Meteo didn't answer in time, try later.", lastReply(h.rtr));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2418,6 +2715,18 @@ void setup()
     RUN_TEST(test_pendingSlotIsExclusiveAndNotSatisfiedByStaleReplies);
     RUN_TEST(test_txBackstop_boundsTheBotNotJustTheSender);
     RUN_TEST(test_sendFailureIsNotReportedAsSuccess);
+    RUN_TEST(test_cmdWeather_noPosition);
+    RUN_TEST(test_cmdWeather_deferredReply);
+    RUN_TEST(test_cmdWeather_cacheHit);
+    RUN_TEST(test_cmdWeather_busy);
+    RUN_TEST(test_cmdWeather_fetchRefused);
+    RUN_TEST(test_cmdWeather_place);
+    RUN_TEST(test_cmdWeather_otherNode);
+    RUN_TEST(test_cmdQuake_needsClock);
+    RUN_TEST(test_cmdQuake_deferredReply);
+    RUN_TEST(test_cmdQuake_garbageIsUnavailable);
+    RUN_TEST(test_webJob_timesOut);
+    RUN_TEST(test_webJob_failureReasons);
     exit(UNITY_END());
 }
 

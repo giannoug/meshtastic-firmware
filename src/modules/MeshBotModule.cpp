@@ -62,6 +62,9 @@ constexpr uint32_t kDmCooldownMs = MESHBOT_DM_COOLDOWN_MS;
 constexpr uint32_t kBroadcastCooldownMs = MESHBOT_BROADCAST_COOLDOWN_MS;
 constexpr uint32_t kPrivilegedCooldownMs = MESHBOT_PRIVILEGED_COOLDOWN_MS;
 constexpr uint32_t kMinTxGapMs = MESHBOT_MIN_TX_GAP_MS;
+// weather/quake: a whole request, geocode included, and how long an answer is reused.
+constexpr uint32_t kWebJobTimeoutMs = 30000;
+constexpr uint32_t kWebCacheMs = 10 * 60 * 1000;
 
 // Time of our last transmit, for the rate limb of txBackstopAllows(). 0 means "nothing sent yet".
 uint32_t lastTxMs = 0;
@@ -382,6 +385,10 @@ const MeshBotModule::Command MeshBotModule::kCommands[] = {
     {"stats", &MeshBotModule::cmdStats, false},
     {"sun", &MeshBotModule::cmdSun, false},
     {"moon", &MeshBotModule::cmdMoon, false},
+#if HAS_WIFI
+    {"weather", &MeshBotModule::cmdWeather, false},
+    {"quake", &MeshBotModule::cmdQuake, false},
+#endif
     {"ackping", &MeshBotModule::cmdAckPing, true},
     {"poll", &MeshBotModule::cmdPoll, true},
     {"notify", &MeshBotModule::cmdNotify, true},
@@ -571,7 +578,7 @@ void MeshBotModule::cmdHelp(const meshtastic_MeshPacket &, const char *args, cha
         pos += (size_t)written;
     }
     if (!wantActions && pos < outLen)
-        snprintf(out + pos, outLen - pos, " +help all | lookup: bare=you, !id=admin");
+        snprintf(out + pos, outLen - pos, " +help all | seen: bare=you, !id=admin");
 }
 
 void MeshBotModule::cmdPing(const meshtastic_MeshPacket &, const char *, char *out, size_t outLen)
@@ -879,6 +886,23 @@ void MeshBotModule::handleAckReply(const meshtastic_MeshPacket &mp)
 
 int32_t MeshBotModule::runOnce()
 {
+#if HAS_WIFI
+    if (webJob.active) {
+        const char *body = nullptr;
+        size_t len = 0;
+        meshbotfetch::Error err = meshbotfetch::Other;
+        int status = 0;
+        const int r = pollFetch(&body, &len, &err, &status);
+        if (r > 0) {
+            onFetchDone(body);
+            free((void *)body);
+        } else if (r < 0) {
+            onFetchDone(nullptr, err, status);
+        } else if (!Throttle::isWithinTimespanMs(webJob.startedMs, kWebJobTimeoutMs)) {
+            onFetchDone(nullptr, meshbotfetch::Timeout);
+        }
+    }
+#endif
     if (pending.active && !Throttle::isWithinTimespanMs(pending.startedMs, pending.timeoutMs)) {
         char reply[48];
         snprintf(reply, sizeof(reply), "Ack !%08x: no response", (unsigned)pending.target);
@@ -894,6 +918,10 @@ int32_t MeshBotModule::runOnce()
     evaluateRules();
     if (pending.active)
         return 1000;
+#if HAS_WIFI
+    if (webJob.active)
+        return 250;
+#endif
 
     // Sleep to the earliest deadline; something past due but held by the backstop retries after a gap.
     uint32_t wait = UINT32_MAX;
@@ -1552,4 +1580,203 @@ void MeshBotModule::cmdJoke(const meshtastic_MeshPacket &, const char *, char *o
     ensureSeeded();
     snprintf(out, outLen, "%s", jokes[random(sizeof(jokes) / sizeof(jokes[0]))]);
 }
+
+#if HAS_WIFI
+void MeshBotModule::cmdWeather(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen)
+{
+    webCommand(mp, args, false, out, outLen);
+}
+
+void MeshBotModule::cmdQuake(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen)
+{
+    webCommand(mp, args, true, out, outLen);
+}
+
+meshbotfetch::Error MeshBotModule::startFetch(const char *url)
+{
+    return meshbotfetch::begin(url);
+}
+
+int MeshBotModule::pollFetch(const char **body, size_t *len, meshbotfetch::Error *err, int *status)
+{
+    return meshbotfetch::poll(body, len, err, status);
+}
+
+void MeshBotModule::webCommand(const meshtastic_MeshPacket &mp, const char *args, bool quake, char *out, size_t outLen)
+{
+    WebJob j = {};
+    j.isQuake = quake;
+    const char *place = nullptr;
+    if (quake && !meshbotweb::parseQuakeArgs(args, j.q, place)) {
+        snprintf(out, outLen, "quake [Nd] [M<mag>] [place|!id]");
+        return;
+    }
+    if (!quake)
+        meshbotweb::parseWeatherArgs(args, j.view, place);
+    if (quake && !(j.nowUtc = getValidTime(RTCQualityDevice))) {
+        snprintf(out, outLen, "Clock not set yet, try later.");
+        return;
+    }
+
+    // A place is geocoded; "!id" (or "@!id") is that node; nothing is the caller.
+    meshtastic_PositionLite p = meshtastic_PositionLite_init_zero;
+    const bool isNode = place && (place[0] == '!' || (place[0] == '@' && place[1] == '!'));
+    if (isNode) {
+        uint32_t n = 0;
+        if (!parseNodeId(place, n) || !knownPosition(n, p)) {
+            snprintf(out, outLen, "No position for %s.", place);
+            return;
+        }
+        const meshtastic_NodeInfoLite *info = nodeDB->getMeshNode(n);
+        if (info && nodeInfoLiteHasUser(info) && info->short_name[0])
+            snprintf(j.name, sizeof(j.name), "%s", info->short_name);
+        else
+            snprintf(j.name, sizeof(j.name), "!%08x", (unsigned)n);
+    } else if (!place && !knownPosition(mp.from, p)) {
+        snprintf(out, outLen, "No position from you. Share it, or try: %s thessaloniki", quake ? "quake" : "weather");
+        return;
+    }
+    const bool geocode = place && !isNode;
+    j.lat = p.latitude_i * 1e-7;
+    j.lon = p.longitude_i * 1e-7;
+
+    // Keyed on a ~1 km grid, so neighbours share an answer; a place is keyed on its name.
+    const unsigned variant = quake ? j.q.days : (unsigned)j.view;
+    if (geocode) {
+        snprintf(j.place, sizeof(j.place), "%s", place);
+        snprintf(j.cacheKey, sizeof(j.cacheKey), "%c%u %.1f @%s", quake ? 'q' : 'w', variant, j.q.minMag, j.place);
+        for (char *c = j.cacheKey; *c; c++)
+            *c = (char)tolower((unsigned char)*c);
+    } else {
+        snprintf(j.cacheKey, sizeof(j.cacheKey), "%c%u %.1f %.2f,%.2f %s", quake ? 'q' : 'w', variant, j.q.minMag, j.lat, j.lon,
+                 j.name);
+    }
+    for (const auto &c : webCache) {
+        if (c.used && strcmp(c.key, j.cacheKey) == 0 && Throttle::isWithinTimespanMs(c.atMs, kWebCacheMs)) {
+            snprintf(out, outLen, "%s", c.text);
+            return;
+        }
+    }
+
+    if (webJob.active) {
+        snprintf(out, outLen, "Busy, try again in a moment.");
+        return;
+    }
+    j.stage = geocode ? WebJob::Geocode : WebJob::Data;
+    j.requester = mp.from;
+    j.replyId = mp.id;
+    j.channel = mp.channel;
+    j.broadcast = isBroadcast(mp.to);
+    j.startedMs = Time::getMillis();
+    webJob = j;
+    char url[512];
+    const meshbotfetch::Error err = !geocode                                                 ? startDataFetch()
+                                    : meshbotweb::geocodeUrl(url, sizeof(url), webJob.place) ? startFetch(url)
+                                                                                             : meshbotfetch::Other;
+    if (err != meshbotfetch::Ok) {
+        webFailText(err, 0, out, outLen);
+        return;
+    }
+    webJob.active = true;
+    setIntervalFromNow(250);
+}
+
+meshbotfetch::Error MeshBotModule::startDataFetch()
+{
+    char url[512];
+    const bool built = webJob.isQuake ? meshbotweb::quakeUrl(url, sizeof(url), webJob.lat, webJob.lon, webJob.q, webJob.nowUtc)
+                                      : meshbotweb::weatherUrl(url, sizeof(url), webJob.lat, webJob.lon);
+    return built ? startFetch(url) : meshbotfetch::Other;
+}
+
+void MeshBotModule::webFailText(meshbotfetch::Error err, int status, char *out, size_t outLen) const
+{
+    using namespace meshbotfetch;
+    const char *svc = webJob.isQuake && webJob.stage == WebJob::Data ? "NOA" : "Open-Meteo";
+    switch (err) {
+    case NoWifi:
+        snprintf(out, outLen, "Bot has no internet right now, try later.");
+        break;
+    case LowMemory:
+        snprintf(out, outLen, "Bot is low on memory, try again in a minute.");
+        break;
+    case Busy:
+        snprintf(out, outLen, "Busy, try again in a moment.");
+        break;
+    case CantConnect:
+        snprintf(out, outLen, "Can't reach %s, try later.", svc);
+        break;
+    case Timeout:
+        snprintf(out, outLen, "%s didn't answer in time, try later.", svc);
+        break;
+    case Dropped:
+        snprintf(out, outLen, "Lost the connection to %s, try later.", svc);
+        break;
+    case HttpStatus:
+        snprintf(out, outLen, "%s answered with error %d, try later.", svc, status);
+        break;
+    case BadBody:
+        snprintf(out, outLen, "%s sent an answer I can't read, try later.", svc);
+        break;
+    default:
+        snprintf(out, outLen, "%s", webJob.isQuake ? "Quake feed unavailable, try later." : "Weather unavailable, try later.");
+    }
+}
+
+void MeshBotModule::onFetchDone(const char *body, meshbotfetch::Error err, int status)
+{
+    if (!webJob.active)
+        return;
+    char text[200];
+    if (!body) {
+        webFailText(err, status, text, sizeof(text));
+        finishWeb(text);
+    } else if (webJob.stage == WebJob::Geocode) {
+        if (!meshbotweb::parseGeocode(body, webJob.lat, webJob.lon, webJob.name, sizeof(webJob.name))) {
+            snprintf(text, sizeof(text), "Can't find \"%s\".", webJob.place);
+            finishWeb(text);
+            return;
+        }
+        webJob.stage = WebJob::Data;
+        if (const meshbotfetch::Error e = startDataFetch()) {
+            webFailText(e, 0, text, sizeof(text));
+            finishWeb(text);
+        }
+    } else {
+        const char *name = webJob.name[0] ? webJob.name : nullptr;
+        meshbotweb::Forecast f;
+        const bool parsed = webJob.isQuake ? meshbotweb::formatQuakes(body, webJob.lat, webJob.lon, webJob.nowUtc, webJob.q, name,
+                                                                      text, sizeof(text))
+                                           : meshbotweb::parseForecast(body, f);
+        if (parsed && !webJob.isQuake)
+            meshbotweb::formatWeather(f, webJob.view, name, text, sizeof(text));
+        if (!parsed) {
+            webFailText(meshbotfetch::BadBody, 0, text, sizeof(text));
+            finishWeb(text);
+            return;
+        }
+        // Into a free or expired slot, else over the oldest.
+        CachedReply *slot = &webCache[0];
+        for (auto &c : webCache) {
+            if (!c.used || !Throttle::isWithinTimespanMs(c.atMs, kWebCacheMs)) {
+                slot = &c;
+                break;
+            }
+            if ((uint32_t)(Time::getMillis() - c.atMs) > (uint32_t)(Time::getMillis() - slot->atMs))
+                slot = &c;
+        }
+        snprintf(slot->key, sizeof(slot->key), "%s", webJob.cacheKey);
+        snprintf(slot->text, sizeof(slot->text), "%s", text);
+        slot->atMs = Time::getMillis();
+        slot->used = true;
+        finishWeb(text);
+    }
+}
+
+void MeshBotModule::finishWeb(const char *text)
+{
+    webJob.active = false; // before the send, so a failed send cannot leave the slot stuck
+    sendTextTo(webJob.broadcast ? NODENUM_BROADCAST : webJob.requester, webJob.channel, text, webJob.replyId);
+}
+#endif
 #endif // MESHTASTIC_EXCLUDE_MESHBOT

@@ -1,6 +1,8 @@
 #pragma once
 #include "configuration.h"
 #if !MESHTASTIC_EXCLUDE_MESHBOT
+#include "MeshBotFetch.h"
+#include "MeshBotWeb.h"
 #include "SinglePortModule.h"
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
@@ -136,6 +138,20 @@ class MeshBotModule : public SinglePortModule, private concurrency::OSThread
     void cmd8ball(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen);
     void cmdJoke(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen);
 
+#if HAS_WIFI
+    // Forecast (Open-Meteo) and recent quakes (NOA) for the caller, a place, or a node named by !id.
+    // Answered late: the handler starts a fetch and the reply goes out from onFetchDone.
+    void cmdWeather(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen);
+    void cmdQuake(const meshtastic_MeshPacket &mp, const char *args, char *out, size_t outLen);
+    // The network seam; the tests replace it. Defaults call meshbotfetch; a body pollFetch returns
+    // is malloc'd and runOnce frees it.
+    virtual meshbotfetch::Error startFetch(const char *url);
+    virtual int pollFetch(const char **body, size_t *len, meshbotfetch::Error *err, int *status);
+    // A fetch for the active job finished: geocode leads to the data fetch, data to the reply. A null
+    // body is a failure, err (and status, for HttpStatus) saying why.
+    void onFetchDone(const char *body, meshbotfetch::Error err = meshbotfetch::Other, int status = 0);
+#endif
+
   private:
     // The one outstanding request the bot tracks, and where to deliver its answer: ackping waits for
     // the ROUTING_APP ack of its own packet and ends in one text message to whoever asked, or in a
@@ -233,5 +249,38 @@ class MeshBotModule : public SinglePortModule, private concurrency::OSThread
 
     // "<prefix><question> | a:3 b:5" for the poll as it stands.
     void formatTally(char *out, size_t outLen, const char *prefix) const;
+
+#if HAS_WIFI
+    // The one weather/quake request in flight. A place name costs a geocode fetch before the data one.
+    struct WebJob {
+        enum Stage : uint8_t { Geocode, Data };
+        Stage stage;
+        bool active, isQuake, broadcast;
+        meshbotweb::WeatherView view;
+        meshbotweb::QuakeQuery q;
+        uint32_t requester, replyId, startedMs, nowUtc;
+        uint8_t channel;
+        double lat, lon;
+        char place[48];    // as typed, for the geocode query and "Can't find"
+        char name[32];     // reply prefix: geocoded name or node label, empty for the caller
+        char cacheKey[64]; // what the answer is cached under
+    };
+    WebJob webJob = {};
+
+    // Recent answers, so neighbours asking the same thing share one fetch.
+    struct CachedReply {
+        char key[64];
+        char text[200];
+        uint32_t atMs;
+        bool used;
+    };
+    CachedReply webCache[4] = {};
+
+    void webCommand(const meshtastic_MeshPacket &mp, const char *args, bool quake, char *out, size_t outLen);
+    meshbotfetch::Error startDataFetch();
+    // The reply for a failed job: what went wrong, naming the service the active stage was asking.
+    void webFailText(meshbotfetch::Error err, int status, char *out, size_t outLen) const;
+    void finishWeb(const char *text);
+#endif
 };
 #endif // MESHTASTIC_EXCLUDE_MESHBOT
