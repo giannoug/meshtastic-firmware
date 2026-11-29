@@ -23,6 +23,7 @@
 #include "WaypointStore.h"
 #include "buzz/buzz.h"
 #include "configuration.h"
+#include "input/InputBroker.h"
 #include "main.h"
 #include "memory/MemAudit.h"
 #include "meshUtils.h"
