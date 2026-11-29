@@ -272,6 +272,11 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
     if (wasLimited)
         *wasLimited = false;
 #ifdef FSCom
+    // Room the walk itself needs on top of the reservation: every entry it opens costs about 1 KB
+    // (descriptor, stdio FILE and lock, VFSFileImpl), several are open at once while it recurses, and
+    // any of those failing is an abort. On a T-Beam with BLE up and no PSRAM the reservation alone
+    // used to leave under 1 KB.
+    constexpr size_t kWalkHeadroom = 8 * 1024;
     // Size the vector once, up front, to what the heap can actually hand out, and cap the walk at that
     // count so push_back() never has to grow it. Any allocation that fails here goes through operator
     // new and raises std::bad_alloc; the ESP32 framework is built with CONFIG_COMPILER_CXX_EXCEPTIONS=n,
@@ -289,7 +294,7 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
     // every matching heap while holding the allocator lock, and on PSRAM boards that walk blocks wifi_malloc()
     // on the other core long enough to trip the interrupt watchdog (#11666).
     while (reservedCount > 0) {
-        void *probe = malloc(reservedCount * sizeof(meshtastic_FileInfo));
+        void *probe = malloc(reservedCount * sizeof(meshtastic_FileInfo) + kWalkHeadroom);
         if (probe) {
             // Observable access so LTO cannot elide the malloc()/free() pair and turn the probe
             // into a compile-time yes.
