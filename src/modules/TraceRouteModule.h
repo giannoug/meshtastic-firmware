@@ -14,7 +14,7 @@
 /*
   One decoded RouteDiscovery reply, kept with the identity of the request it answers.
 
-  The route arrays are stored as they look after alterReceivedProtobuf() has run, so they already
+  The route arrays are stored as they look after updateRoute() has run, so they already
   carry insertUnknownHops()' placeholders and this node's own appended SNR - the same data the
   text summary is built from, without a caller having to parse that text back apart.
 */
